@@ -2139,6 +2139,7 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._grid_last_refresh_monotonic: float | None = None
         self._phase_export_urgent_trigger = PhaseExportUrgentTrigger()
         self._phase_export_urgent_in_progress = False
+        self._phase_export_urgent_retry_cancel = None
         self._control_cycle_lock = asyncio.Lock()
 
         self.runtime_mode: dict[str, Any] = {
@@ -2522,6 +2523,10 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._shelly_poll_unsubscribe = None
             if self._grid_refresh_cancel is not None:
                 self._grid_refresh_cancel()
+            retry_cancel = getattr(self, "_phase_export_urgent_retry_cancel", None)
+            if retry_cancel is not None:
+                retry_cancel()
+                self._phase_export_urgent_retry_cancel = None
                 self._grid_refresh_cancel = None
             self._grid_refresh_pending = False
 
@@ -2578,7 +2583,8 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         limit_w = self._phase_export_limit_w_by_entity().get(str(entity_id))
         if limit_w is None:
             return False
-        return self._phase_export_urgent_trigger.should_refresh(
+        trigger = self._phase_export_urgent_trigger
+        due = trigger.should_refresh(
             now_s=self._clock.monotonic(),
             phase_power_w=raw_state,
             limit_w=limit_w,
@@ -2591,6 +2597,44 @@ class ZendureSmartFlowCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     ).values()
                 ),
             ),
+        )
+        retry_after_s = getattr(trigger, "retry_after_s", None)
+        if not due and retry_after_s is not None:
+            self._schedule_phase_export_urgent_retry(str(entity_id), retry_after_s)
+        return due
+
+    def _schedule_phase_export_urgent_retry(
+        self, entity_id: str, delay_s: float
+    ) -> None:
+        """Look at a phase reading again once the urgent interval is over.
+
+        A meter that only reports changes sends nothing while the export
+        stays above the limit, so without this the violation would wait for
+        the next regular cycle.
+        """
+
+        if getattr(self, "_phase_export_urgent_retry_cancel", None) is not None:
+            return
+
+        @callback
+        def _retry(_now) -> None:
+            self._phase_export_urgent_retry_cancel = None
+            state = self.hass.states.get(entity_id)
+            if state is None:
+                return
+            if self._phase_export_urgent_refresh_due(
+                entity_id,
+                power_to_watts(
+                    getattr(state, "state", None),
+                    (getattr(state, "attributes", None) or {}).get(
+                        "unit_of_measurement"
+                    ),
+                ),
+            ):
+                self.hass.add_job(self._async_phase_export_urgent_refresh)
+
+        self._phase_export_urgent_retry_cancel = async_call_later(
+            self.hass, max(0.05, float(delay_s)), _retry
         )
 
     async def _async_phase_export_urgent_refresh(self) -> None:
